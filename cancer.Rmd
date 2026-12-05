@@ -1,0 +1,1092 @@
+---
+title: "STA437 Code Submission: Breast Cancer Multi-omics Analysis"
+author: "Siru Zhao, Liwen Wang"
+date: "December 4, 2026"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_caption: true
+    keep_tex: false
+fontsize: 11pt
+geometry: margin=1in
+---
+
+This file reproduces the numerical results, main figures, and selected supplementary figures in our project report. Code is organized in execution order, with checks of data alignment and key PCA/CCA calculations. All molecular modeling and exploratory plots use the 200 training patients; the 50 held-out patients are used only to evaluate the CCA directions fitted on training data. Existing plotting code is retained. Place all three input CSV files alongside this Rmd before knitting.
+
+# Setup
+
+```{r}
+library(tidyverse)
+
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center", out.width = "\\linewidth", dpi = 150)
+
+input_files <- c("tcga_brca_methylation.csv",
+                 "tcga_brca_expression.csv",
+                 "tcga_brca_clinical.csv")
+```
+
+
+# Data Description and Preprocessing
+## Read and match patients
+```{r}
+methyl <- read.csv(
+  "tcga_brca_methylation.csv",
+  check.names = FALSE
+  )
+
+expr <- read.csv(
+  "tcga_brca_expression.csv",
+  check.names = FALSE
+  )
+
+clinical <- read.csv(
+  "tcga_brca_clinical.csv",
+  na.strings = c("NA", "")
+  )
+
+dim(methyl)
+dim(expr)
+dim(clinical)
+
+# Same Patient Check
+ids <- Reduce(
+  intersect,
+  list(
+    clinical$patient_id,
+    expr$patient_id,
+    methyl$patient_id
+  )
+)
+
+clinical <- clinical[match(ids, clinical$patient_id),]
+expr <- expr[match(ids, expr$patient_id),]
+methyl <- methyl[match(ids, methyl$patient_id),]
+```
+
+
+```{r}
+# (remove ids)
+X_full <- as.matrix(methyl[, -1, drop = FALSE])
+Y_full <- as.matrix(expr[, -1, drop = FALSE])
+
+rownames(X_full) <- ids
+rownames(Y_full) <- ids
+dim(X_full)
+dim(Y_full)
+```
+
+
+All three datasets use the same matched patient order. The molecular matrices contain only the measured features, with patient IDs retained as row names.
+
+## Data integrity checks
+The data are matched by patient ID before analysis. We check uniqueness, aligned row order, missing molecular values, and constant features.
+
+```{r}
+# Each patient occurs once in
+raw_ids <- list(methylation = methyl$patient_id,
+                expression = expr$patient_id,
+                clinical = clinical$patient_id)
+id_checks <- data.frame(
+  Dataset = names(raw_ids),
+  Patients = vapply(raw_ids, length, integer(1)),
+  Duplicate_IDs = vapply(raw_ids, function(z) sum(duplicated(z)), integer(1)),
+  Missing_IDs = vapply(raw_ids, function(z) sum(is.na(z) | z == ""), integer(1))
+)
+knitr::kable(id_checks, caption = "Patient identifier quality checks.")
+
+stopifnot(all(id_checks$Duplicate_IDs == 0),
+          all(id_checks$Missing_IDs == 0),
+          identical(as.character(clinical$patient_id), as.character(ids)),
+          identical(as.character(expr$patient_id), as.character(ids)),
+          identical(as.character(methyl$patient_id), as.character(ids)),
+          identical(rownames(X_full), rownames(Y_full)),
+          is.numeric(X_full), is.numeric(Y_full),
+          !anyNA(X_full), !anyNA(Y_full),
+          all(is.finite(X_full)), all(is.finite(Y_full)))
+
+# A constant feature cannot be standardized for PCA.
+feature_sds <- list(Methylation = apply(X_full, 2, sd),
+                    Expression = apply(Y_full, 2, sd))
+variance_checks <- data.frame(
+  Dataset = names(feature_sds),
+  Features = vapply(feature_sds, length, integer(1)),
+  Zero_SD = vapply(feature_sds, function(z) sum(z <= 0), integer(1)),
+  Min_SD = vapply(feature_sds, min, numeric(1)),
+  Max_SD = vapply(feature_sds, max, numeric(1))
+)
+knitr::kable(variance_checks, digits = 4,
+             caption = "Molecular feature variability checks.")
+stopifnot(all(variance_checks$Zero_SD == 0))
+```
+
+## Missing values and stage labels
+
+```{r}
+sum(is.na(methyl))
+sum(is.na(expr))
+sum(is.na(clinical))
+```
+
+
+```{r}
+# Six missing ages, one originally missing cancer stage, two additional labels recorded as "stage x" in the full dataset
+colSums(is.na(clinical))
+table(clinical$stage, useNA = "ifany")
+
+# make a four-stage grouping
+clinical_full <- clinical |>
+  mutate(
+    stage_group = case_when(
+      grepl("^stage iv", stage, ignore.case = TRUE) ~ "IV",
+      grepl("^stage iii", stage, ignore.case = TRUE) ~ "III",
+      grepl("^stage ii", stage, ignore.case = TRUE) ~ "II",
+      grepl("^stage i", stage, ignore.case = TRUE) ~ "I",
+      TRUE ~ NA_character_
+    ),
+    stage_group = factor(stage_group, levels = c("I", "II", "III", "IV")),
+    vital_status = factor(vital_status,
+                          levels = c(0, 1),
+                          labels = c("Alive", "Dead"))
+  )
+
+table(clinical_full$stage_group, useNA = "ifany")
+stopifnot(!anyNA(X_full), !anyNA(Y_full))
+```
+
+
+## Training and held-out split
+
+```{r}
+set.seed(437)
+n <- nrow(X_full)
+stopifnot(n == 250, nrow(Y_full) == n, nrow(clinical_full) == n)
+
+train <- sample(seq_len(n), size = 0.8 * n, replace = FALSE)
+test <- setdiff(seq_len(n), train)
+
+X <- X_full[train, , drop = FALSE]
+Y <- Y_full[train, , drop = FALSE]
+X_test <- X_full[test, , drop = FALSE]
+Y_test <- Y_full[test, , drop = FALSE]
+clinical <- clinical_full[train, , drop = FALSE]
+clinical_test <- clinical_full[test, , drop = FALSE]
+
+stopifnot(identical(rownames(X), rownames(Y)),
+          identical(rownames(X_test), rownames(Y_test)),
+          length(intersect(train, test)) == 0)
+
+# Dataset dimensions and stage counts in the training sample.
+knitr::kable(data.frame(
+  Dataset = c("Gene expression", "DNA methylation", "Clinical information"),
+  Patients = c(nrow(Y_full), nrow(X_full), nrow(clinical_full)),
+  Variables = c(ncol(Y_full), ncol(X_full), 4)
+), caption = "Dataset overview (corresponds to Table 1 in the report).")
+
+table(clinical$stage_group, useNA = "ifany")
+dim(X); dim(Y); dim(X_test); dim(Y_test)
+
+# check same patient IDs
+stopifnot(identical(rownames(X), clinical$patient_id),
+          identical(rownames(Y), clinical$patient_id),
+          identical(rownames(X_test), clinical_test$patient_id),
+          identical(rownames(Y_test), clinical_test$patient_id),
+          nrow(X) == 200, nrow(X_test) == 50)
+```
+
+
+# Descriptive Statistics (training patients)
+## Molecular feature summaries
+The table reports basic summaries of each molecular feature, based only on training patients. Separate ranges are appropriate because the two data types have different measurement scales.
+
+```{r}
+feature_summary <- function(M, dataset_name) {
+  data.frame(
+    Dataset = dataset_name,
+    Feature = colnames(M),
+    Mean = colMeans(M),
+    Median = apply(M, 2, median),
+    SD = apply(M, 2, sd),
+    Min = apply(M, 2, min),
+    Max = apply(M, 2, max),
+    row.names = NULL
+  )
+}
+
+molecular_stats <- dplyr::bind_rows(
+  feature_summary(X, "Methylation"),
+  feature_summary(Y, "Expression")
+)
+knitr::kable(molecular_stats, digits = 3,
+             caption = "Training-sample descriptive statistics of molecular features.")
+```
+
+## Clinical summaries
+
+```{r}
+# observed ages and missingnes
+age_summary <- data.frame(
+  Observed = sum(!is.na(clinical$age)),
+  Missing = sum(is.na(clinical$age)),
+  Mean = mean(clinical$age, na.rm = TRUE),
+  SD = sd(clinical$age, na.rm = TRUE),
+  Median = median(clinical$age, na.rm = TRUE),
+  Min = min(clinical$age, na.rm = TRUE),
+  Max = max(clinical$age, na.rm = TRUE)
+)
+knitr::kable(age_summary, digits = 2, caption = "Patient age in the training sample.")
+knitr::kable(as.data.frame(table(clinical$stage_group, useNA = "ifany")),
+             col.names = c("Cancer stage", "Patients"),
+             caption = "Cancer stage counts in the training sample.")
+knitr::kable(as.data.frame(table(clinical$vital_status, useNA = "ifany")),
+             col.names = c("Vital status", "Patients"),
+             caption = "Vital status counts in the training sample.")
+```
+
+# Exploratory Data Analysis (training )
+## Molecular feature distributions
+The molecular measurements are reshaped into long format for the EDA figures.
+
+```{r}
+X_long <- as.data.frame(X) |>
+  pivot_longer(cols = everything(), names_to = "feature", values_to = "value")
+
+Y_long <- as.data.frame(Y) |>
+  pivot_longer(cols = everything(), names_to = "feature", values_to = "value")
+```
+
+
+```{r, fig.width=9, fig.height=5.5}
+# Violin Plot
+selected_cpg <- colnames(X)[1:4]
+
+X_long |>
+  filter(feature %in% selected_cpg) |>
+  ggplot(aes(x = feature, y = value)) +
+  geom_violin(
+    fill = "darkolivegreen3",
+    alpha = 0.65,
+    trim = TRUE
+  ) +
+  geom_boxplot(
+    width = 0.12,
+    fill = "white",
+    outlier.shape = NA
+  ) +
+  labs(
+    title = "Violin plots of selected methylation features",
+    x = NULL,
+    y = "Methylation value"
+  ) + theme_classic() +
+  theme(
+    plot.title = element_text(size = 16, hjust = 0.5, face = "bold"),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12)
+  )
+```
+
+
+## Distribution of cancer stages
+
+```{r, fig.width=8, fig.height=4.5}
+ggplot(
+  clinical |> filter(!is.na(stage_group)),
+  aes(x = stage_group)
+) +
+  geom_bar(fill = "palevioletred2") +
+  labs(
+    title = "Distribution of breast cancer stages",
+    x = "Cancer stage",
+    y = "Number of patients"
+  ) + theme_classic() +
+  theme(
+    plot.title = element_text(size = 16, hjust = 0.5, face = "bold"),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12)
+  )
+```
+
+
+The single Stage IV training patient and the unequal stage counts are important limitations for comparisons of PCA and CCA scores across stages.
+
+### DNA methylation distributions
+
+```{r, fig.width=10, fig.height=11}
+ggplot(
+  X_long,
+  aes(x = value, y = after_stat(density))
+) +
+  geom_histogram(
+    bins = 25,
+    fill = "seagreen3",
+    colour = "white",
+    alpha = 0.7
+  ) +
+  geom_density(
+    colour = "black",
+    linewidth = 0.7
+  ) +
+  facet_wrap(~ feature, ncol = 3) +
+  labs(
+    title = "Distributions of DNA methylation measurements",
+    x = "Methylation value",
+    y = "Density"
+  )
+```
+
+### Gene expression distributions
+```{r, fig.width=11, fig.height=9}
+ggplot(
+  Y_long,
+  aes(x = value, y = after_stat(density))
+) +
+  geom_histogram(
+    bins = 25,
+    fill = "gold",
+    colour = "white",
+    alpha = 0.7
+  ) +
+  geom_density(
+    colour = "sienna",
+    linewidth = 0.7
+  ) +
+  facet_wrap(~ feature, ncol = 4, scales = "free") +
+  labs(
+    title = "Distributions of gene-expression measurements",
+    x = "Expression value",
+    y = "Density"
+  ) 
+```
+
+## age distribution
+```{r, fig.width=8, fig.height=4.5}
+ggplot(clinical, aes(x = age)) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    bins = 20,
+    fill = "seagreen3",
+    colour = "white",
+    alpha = 0.7,
+    na.rm = TRUE
+  ) +
+  geom_density(
+    colour = "black",
+    linewidth = 1,
+    na.rm = TRUE
+  ) +
+  labs(
+    title = "Distribution of patient ages",
+    x = "Age",
+    y = "Density"
+  ) +
+  theme_minimal()
+```
+
+# Principal Component Analysis (training )
+## Fit PCA separately
+```{r}
+pca_X <- prcomp(X, center = TRUE, scale. = TRUE)
+pca_Y <- prcomp(Y, center = TRUE, scale. = TRUE)
+
+# scores and directions
+X_pc <- pca_X$x
+Y_pc <- pca_Y$x
+
+X_directions <- pca_X$rotation
+Y_directions <- pca_Y$rotation
+```
+
+
+## Numerical checks of the PCA calculation
+The standardized training features should have mean zero and sample variance one. The PCA score covariance matrix should be diagonal, with diagonal entries equal to the component variances returned by `prcomp()`.
+
+```{r}
+check_pca <- function(M, fit, label) {
+  Z <- scale(M, center = fit$center, scale = fit$scale)
+  score_cov <- cov(fit$x)
+  eigenvalue_matrix <- diag(fit$sdev^2, nrow = length(fit$sdev))
+  reconstruction_error <- max(abs(score_cov - eigenvalue_matrix))
+  direction_error <- max(abs(crossprod(fit$rotation) -
+                               diag(ncol(fit$rotation))))
+  output <- data.frame(
+    Dataset = label,
+    Max_abs_standardized_mean = max(abs(colMeans(Z))),
+    Max_abs_standardized_var_minus_1 = max(abs(apply(Z, 2, var) - 1)),
+    Max_abs_score_covariance_error = reconstruction_error,
+    Max_abs_direction_orthogonality_error = direction_error
+  )
+  stopifnot(all(is.finite(as.matrix(output[-1]))),
+            max(abs(colMeans(Z))) < 1e-8,
+            max(abs(apply(Z, 2, var) - 1)) < 1e-8,
+            reconstruction_error < 1e-8,
+            direction_error < 1e-8)
+  output
+}
+knitr::kable(dplyr::bind_rows(check_pca(X, pca_X, "Methylation"),
+                             check_pca(Y, pca_Y, "Expression")),
+             digits = 10, caption = "PCA numerical verification.")
+```
+
+## Explained variance and 90% cumulative threshold
+
+```{r}
+# PVE
+pve_X <- pca_X$sdev^2 / sum(pca_X$sdev^2)
+pve_Y <- pca_Y$sdev^2 / sum(pca_Y$sdev^2)
+
+pca_variance <- bind_rows(
+  data.frame(
+    Dataset = "Methylation",
+    PC = seq_along(pve_X),
+    PVE = 100 * pve_X
+  ),
+  data.frame(
+    Dataset = "Expression",
+    PC = seq_along(pve_Y),
+    PVE = 100 * pve_Y
+  )
+)
+# 90%
+cum_X <- cumsum(pve_X)
+cum_Y <- cumsum(pve_Y)
+
+k_X <- which(cum_X >= 0.90)[1]
+k_Y <- which(cum_Y >= 0.90)[1]
+
+data.frame(
+  Dataset = c("Methylation", "Expression"),
+  PCs_90 = c(k_X, k_Y),
+  Cumulative_PVE = round(
+    100 * c(cum_X[k_X], cum_Y[k_Y]), 2
+  )
+)
+
+round(100 * cum_X[2], 2)
+round(100 * cum_Y[2], 2)
+
+
+# PC1-PC5
+pca_variance |>
+  filter(PC <= 5)
+```
+
+
+## Figure: PCA scree plots
+
+```{r, fig.width=10, fig.height=5}
+# Scree plots
+pve_df <- bind_rows(
+  data.frame(
+    PC = 1:8,
+    PVE = 100 * pve_Y[1:8],
+    Dataset = "Expression"
+  ),
+  data.frame(
+    PC = 1:8,
+    PVE = 100 * pve_X[1:8],
+    Dataset = "Methylation"
+  )
+)
+ggplot(pve_df, aes(x = PC, y = PVE)) +
+  geom_col(
+    fill = "aquamarine3",
+    width = 0.7
+  ) +
+  geom_text(
+    aes(label = paste0(round(PVE, 1), "%")),
+    vjust = -0.5,
+    size = 3
+  ) +
+  facet_wrap(~ Dataset, nrow = 1) +
+  scale_x_continuous(breaks = 1:8) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "PCA Variance Explained",
+    x = "Principal Component",
+    y = "Variance Explained (%)"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 16, hjust = 0.5),
+    strip.background = element_blank(),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    strip.text = element_text(size = 13)
+  )
+```
+
+
+## Figure: PCA PC1 and PC2 score maps
+
+```{r, fig.width=9, fig.height=5}
+pca_scores <- bind_rows(
+  clinical |>
+    mutate(
+      PC1 = X_pc[, 1],
+      PC2 = X_pc[, 2],
+      Dataset = "Methylation"
+    ),
+  clinical |>
+    mutate(
+      PC1 = Y_pc[, 1],
+      PC2 = Y_pc[, 2],
+      Dataset = "Expression"
+    )
+)
+
+ggplot(
+  pca_scores,
+  aes(x = PC1, y = PC2)
+) +
+  geom_point(
+    colour = "pink",
+    size = 1.8,
+    alpha = 0.7
+  ) +
+  facet_wrap(~ Dataset, scales = "free") +
+  labs(
+    title = "First Two Principal Components",
+    x = "PC1",
+    y = "PC2"
+  ) +
+  theme_classic() +
+  theme(
+    plot.title = element_text(hjust = 0.5, size = 16),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 13)
+  )
+```
+
+
+## PCA correlations across datasets
+
+```{r}
+# compare the same training patients
+pc_cor <- cor(X_pc[, 1:3, drop = FALSE],
+              Y_pc[, 1:3, drop = FALSE])
+rownames(pc_cor) <- paste0("Methylation PC", 1:3)
+colnames(pc_cor) <- paste0("Expression PC", 1:3)
+
+knitr::kable(round(pc_cor, 3),
+             caption = "Correlations between the first three PC scores from both datasets.")
+```
+
+
+## Figure: relationship between first PCs
+
+```{r, fig.width=8, fig.height=5.5}
+pc1_scores <- data.frame(
+  Expression_PC1 = Y_pc[, 1],
+  Methylation_PC1 = X_pc[, 1]
+)
+
+r_pc1 <- cor(
+  pc1_scores$Expression_PC1,
+  pc1_scores$Methylation_PC1
+)
+
+ggplot(
+  pc1_scores,
+  aes(
+    x = Expression_PC1,
+    y = Methylation_PC1
+  )
+) +
+  geom_point(
+    colour = "sienna",
+    size = 1.8,
+    alpha = 0.7
+  ) +
+  geom_smooth(
+    method = "lm",
+    se = FALSE,
+    colour = "tan1",
+    linewidth = 1
+  ) +
+  labs(
+    title = paste0(
+      "Association Between First PCs (r = ",
+      round(r_pc1, 3), ")"
+    ),
+    x = "Gene Expression PC1",
+    y = "DNA Methylation PC1"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 16, hjust = 0.5),
+    strip.background = element_blank(),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    strip.text = element_text(size = 13)
+  )
+```
+
+### Gene expression PC directions
+```{r, fig.width=10, fig.height=7}
+# Expression PC directions
+pca_Y_weights <- data.frame(
+  Feature = rep(colnames(Y), times = 2),
+  Weight = as.vector(Y_directions[, 1:2]),
+  Component = rep(c("PC1", "PC2"), each = ncol(Y))
+)
+
+ggplot(
+  pca_Y_weights,
+  aes(x = reorder(Feature, Weight), y = Weight)
+) +
+  geom_col(fill = "orange") +
+  facet_wrap(~ Component, scales = "free_x") +
+  coord_flip() +
+  labs(
+    title = "Expression PCA Directions",
+    x = NULL,
+    y = "PC Weight"
+  ) 
+```
+
+### Methylation PC directions
+
+```{r, fig.width=10, fig.height=7}
+# Methylation PC directions
+pca_X_weights <- data.frame(
+  Feature = rep(colnames(X), times = 2),
+  Weight = as.vector(X_directions[, 1:2]),
+  Component = rep(c("PC1", "PC2"), each = ncol(X))
+)
+
+ggplot(
+  pca_X_weights,
+  aes(x = reorder(Feature, Weight), y = Weight)
+) +
+  geom_col(fill = "steelblue") +
+  facet_wrap(~ Component, scales = "free_x") +
+  coord_flip() +
+  labs(
+    title = "Methylation PCA Directions",
+    x = NULL,
+    y = "PC Weight"
+  ) +
+  theme_minimal()
+```
+
+
+
+
+
+## Clinical interpretation of PCA
+
+```{r}
+# One set of score data is reused for the age and stage figures.
+pca_scores_long <- pca_scores |>
+  pivot_longer(cols = c(PC1, PC2),
+               names_to = "Component", values_to = "Score")
+```
+
+
+### Figure: PCA scores across stages
+
+```{r, fig.width=9, fig.height=5.5}
+# PC scores across cancer stages
+ggplot(
+  pca_scores_long |>
+    filter(!is.na(stage_group)),
+  aes(x = stage_group, y = Score, fill = stage_group)
+) +
+  geom_boxplot(alpha = 0.8) +
+  facet_grid(Dataset ~ Component, scales = "free_y") +
+  labs(
+    title = "PCA Scores Across Cancer Stages",
+    x = "Cancer Stage",
+    y = "PC Score",
+    fill = "Stage"
+  ) +
+  theme_classic()+
+  theme(
+    plot.title = element_text(size = 16, hjust = 0.5),
+    strip.background = element_blank(),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    strip.text = element_text(size = 13)
+  )
+```
+
+
+### Figure: PCA scores by age 
+```{r, fig.width=10, fig.height=6}
+# PC scores and patient age
+ggplot(
+  pca_scores_long,
+  aes(
+    x = age,
+    y = Score,
+    colour = stage_group,
+    shape = vital_status
+  )
+) +
+  geom_point(size = 1.8, alpha = 0.7, na.rm = TRUE) +
+  facet_grid(Dataset ~ Component, scales = "free_y") +
+  labs(
+    title = "PCA Scores and Patient Age",
+    x = "Age",
+    y = "PC Score",
+    colour = "Cancer Stage",
+    shape = "Vital Status"
+  ) +
+  theme_minimal()
+```
+
+
+# Canonical Correlation Analysis (training )
+##  CCA and canonical scores
+```{r}
+cca_fit <- cancor(X, Y)
+
+cca_fit$cor
+U <- cca_fit$xcoef
+V <- cca_fit$ycoef
+
+# scores
+A <- scale(X, center = cca_fit$xcenter, scale = FALSE) %*% U
+B <- scale(Y, center = cca_fit$ycenter, scale = FALSE) %*% V
+```
+
+
+## Numerical checks of CCA correlations
+
+Check that correlations calculated directly from the fitted training scores reproduce the first three canonical correlations reported by `cancor()`.
+```{r}
+cca_direct_cor <- cor(A[, 1:3, drop = FALSE],
+                      B[, 1:3, drop = FALSE])
+cca_check <- data.frame(
+  Pair = paste0("CCA", 1:3),
+  cancor = cca_fit$cor[1:3],
+  Score_correlation = diag(cca_direct_cor),
+  Absolute_difference = abs(cca_fit$cor[1:3] - diag(cca_direct_cor))
+)
+knitr::kable(cca_check, digits = 9,
+             caption = "CCA fit versus direct paired-score correlations.")
+stopifnot(max(cca_check$Absolute_difference) < 1e-8,
+          nrow(A) == nrow(X), nrow(B) == nrow(Y))
+```
+
+## Figure: first three paired canonical scores
+```{r}
+cca_scores <- data.frame(
+  Methylation = as.vector(A[, 1:3]),
+  Expression = as.vector(B[, 1:3]),
+  Pair = factor(rep(
+    paste0("CCA", 1:3),
+    each = nrow(A)
+  ))
+)
+
+ggplot(
+  cca_scores,
+  aes(x = Expression, y = Methylation)
+) +
+  geom_point(alpha = 0.8, colour = "plum3") +
+  facet_wrap(~ Pair, scales = "free") +
+  labs(
+    title = "First Three Canonical Pairs",
+    x = "Gene Expression Canonical Score",
+    y = "DNA Methylation Canonical Score"
+  )+ theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 16, hjust = 0.5),
+    strip.background = element_blank(),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    strip.text = element_text(size = 13)
+  )
+```
+
+
+## Figure: CCA1 vs CCA2 within each dataset
+```{r, fig.width=10, fig.height=5.5}
+cca_score_maps <- bind_rows(
+  clinical |>
+    mutate(
+      CCA1 = B[, 1],
+      CCA2 = B[, 2],
+      Dataset = "Expression"
+    ),
+  clinical |>
+    mutate(
+      CCA1 = A[, 1],
+      CCA2 = A[, 2],
+      Dataset = "Methylation"
+    )
+)
+
+ggplot(
+  cca_score_maps,
+  aes(
+    x = CCA1,
+    y = CCA2,
+    colour = stage_group,
+    shape = vital_status
+  )
+) +
+  geom_point(size = 1.6, alpha = 0.8) +
+  facet_wrap(~ Dataset, nrow = 1, scales = "free") +
+  labs(
+    title = "First Two Canonical Scores",
+    x = "CCA1",
+    y = "CCA2",
+    colour = "Cancer Stage",
+    shape = "Vital Status"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 16, hjust = 0.5),
+    strip.background = element_blank(),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    strip.text = element_text(size = 13)
+  )
+```
+
+
+### Gene expression canonical weights
+
+```{r, fig.width=11, fig.height=8}
+# Expression canonical weights
+expression_weights <- data.frame(
+  Feature = rep(colnames(Y), times = 3),
+  Weight = as.vector(V[, 1:3]),
+  Component = rep(
+    c("CCA1", "CCA2", "CCA3"),
+    each = ncol(Y)
+  )
+)
+
+ggplot(
+  expression_weights,
+  aes(x = reorder(Feature, Weight), y = Weight)
+) +
+  geom_col(fill = "orange") +
+  facet_wrap(~ Component, scales = "free_x") +
+  coord_flip() +
+  labs(
+    title = "Expression Canonical Weights",
+    x = NULL,
+    y = "Canonical Weight"
+  ) 
+```
+
+
+### DNA methylation canonical weights
+```{r, fig.width=11, fig.height=8}
+# Methylation canonical weights
+methylation_weights <- data.frame(
+  Feature = rep(colnames(X), times = 3),
+  Weight = as.vector(U[, 1:3]),
+  Component = rep(
+    c("CCA1", "CCA2", "CCA3"),
+    each = ncol(X)
+  )
+)
+
+ggplot(
+  methylation_weights,
+  aes(x = reorder(Feature, Weight), y = Weight)
+) +
+  geom_col(fill = "steelblue") +
+  facet_wrap(~ Component, scales = "free_x") +
+  coord_flip() +
+  labs(
+    title = "Methylation Canonical Weights",
+    x = NULL,
+    y = "Canonical Weight"
+  )
+```
+
+
+
+## Clinical interpretation of CCA
+```{r}
+clinical_scores <- clinical |>
+  mutate(
+    Meth_CCA1 = A[, 1], Meth_CCA2 = A[, 2],
+    Expr_CCA1 = B[, 1], Expr_CCA2 = B[, 2]
+  )
+clinical_scores_long <- clinical_scores |>
+  pivot_longer(cols = c(Meth_CCA1, Meth_CCA2, Expr_CCA1, Expr_CCA2),
+               names_to = "Component", values_to = "Score")
+```
+
+### Figure: canonical scores by cancer stage 
+```{r, fig.width=9, fig.height=5.5}
+ggplot(
+  clinical_scores_long |>
+    filter(!is.na(stage_group)),
+  aes(
+    x = stage_group,
+    y = Score,
+    fill = stage_group
+  )
+) +
+  geom_boxplot(alpha = 0.6, na.rm = TRUE) +
+  facet_wrap(~ Component, scales = "free_y") +
+  labs(
+    title = "Canonical Scores Across Cancer Stages",
+    x = "Cancer Stage",
+    y = "Canonical Score",
+    fill = "Stage"
+  ) +
+  theme_classic()+
+  theme(
+    plot.title = element_text(size = 16, hjust = 0.5),
+    strip.background = element_blank(),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    strip.text = element_text(size = 13)
+  )
+```
+
+
+### Figure: canonical scores by patient age
+```{r, fig.width=10, fig.height=6}
+ggplot(
+  clinical_scores_long,
+  aes(
+    x = age,
+    y = Score,
+    colour = stage_group,
+    shape = vital_status
+  )
+) +
+  geom_point(alpha = 0.7, size = 1.8, na.rm = TRUE) +
+  facet_wrap(~ Component, scales = "free_y") +
+  labs(
+    title = "First Two Canonical Components and Patient Age",
+    x = "Age",
+    y = "Canonical Score",
+    colour = "Cancer Stage",
+    shape = "Vital Status"
+  ) +
+  theme_minimal()+
+  theme(
+    plot.title = element_text(size = 16, hjust = 0.5),
+    strip.background = element_blank(),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    strip.text = element_text(size = 13)
+  )
+```
+
+
+# Held-out Validation (50 patients)
+```{r}
+stopifnot(
+  identical(colnames(X), colnames(X_test)),
+  identical(colnames(Y), colnames(Y_test))
+)
+
+# center test data by training means
+X_test_c <- scale(
+  X_test,
+  center = cca_fit$xcenter,
+  scale = FALSE
+)
+
+Y_test_c <- scale(
+  Y_test,
+  center = cca_fit$ycenter,
+  scale = FALSE
+)
+
+# Apply the canonical directions from training data
+A_test <- X_test_c %*% U
+B_test <- Y_test_c %*% V
+
+# Verify dimensions
+dim(A_test)
+dim(B_test)
+```
+
+```{r}
+train_cor <- cca_fit$cor[1:3]
+test_cor <- diag(cor(A_test[, 1:3, drop = FALSE],
+                     B_test[, 1:3, drop = FALSE]))
+cca_comparison <- data.frame(
+  Pair = paste0("CCA", 1:3),
+  Training = train_cor,
+  `Held-out` = test_cor,
+  check.names = FALSE
+)
+knitr::kable(
+  transform(cca_comparison,
+            Training = round(Training, 3),
+            `Held-out` = round(`Held-out`, 3)),
+  caption = "Training and held-out correlations for the first three canonical pairs."
+)
+
+cca_comparison
+```
+
+## Held-out canonical-score scatterplots
+```{r, fig.width=10, fig.height=5.5}
+test_scores <- clinical_test |>
+  mutate(
+    Meth_CCA1 = A_test[, 1],
+    Meth_CCA2 = A_test[, 2],
+    Meth_CCA3 = A_test[, 3],
+    Expr_CCA1 = B_test[, 1],
+    Expr_CCA2 = B_test[, 2],
+    Expr_CCA3 = B_test[, 3]
+  )
+
+test_plot <- bind_rows(
+  test_scores |>
+    transmute(
+      Pair = "CCA1",
+      Methylation = Meth_CCA1,
+      Expression = Expr_CCA1,
+      stage_group,
+      vital_status
+    ),
+  test_scores |>
+    transmute(
+      Pair = "CCA2",
+      Methylation = Meth_CCA2,
+      Expression = Expr_CCA2,
+      stage_group,
+      vital_status
+    ),
+  test_scores |>
+    transmute(
+      Pair = "CCA3",
+      Methylation = Meth_CCA3,
+      Expression = Expr_CCA3,
+      stage_group,
+      vital_status
+    )
+)
+
+ggplot(
+  test_plot,
+  aes(
+    x = Expression,
+    y = Methylation,
+    colour = stage_group,
+    shape = vital_status
+  )
+) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  facet_wrap(~ Pair, scales = "free") +
+  labs(
+    title = "Canonical Pairs in Held-out Patients",
+    x = "Gene Expression Canonical Score",
+    y = "DNA Methylation Canonical Score",
+    colour = "Stage",
+    shape = "Vital status"
+  )
+```
+
+
+
+
